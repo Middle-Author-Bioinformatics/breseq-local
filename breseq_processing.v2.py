@@ -1,3 +1,4 @@
+from mab_usage import UsageJob
 import boto3
 import os
 import subprocess
@@ -9,9 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import pandas as pd
 
-# NOTE: emailing has been removed. The web app addresses runs purely by their
-# result code (the flat S3 slug), and the results viewer polls the bucket, so
-# there is no send_email import or call anywhere in this pipeline anymore.
+# Submitter results still use the web app. Owner pickup/failure alerts
+# are sent separately by the shared mab_usage tracker.
 from gen_presign_url import generate_presigned_url, shorten_url  # noqa: F401  (kept for optional CLI use)
 import mimetypes
 
@@ -756,76 +756,85 @@ def process_s3_folder(s3_folder, input_bucket, results_bucket, local_base_dir, b
         {"samples": [{"label": "A_2019_1", "key": "A_2019_1"},
                      {"label": "ST_2019_2", "key": "ST_2019_2"}]}
     """
-    try:
-        print(f"Processing S3 folder: {s3_folder}")
+    with UsageJob("breseq", s3_folder, f"s3://{input_bucket}",
+                  log_path="/home/ark/MAB/bin/cronlogs/breseq_cron.log") as usage:
+        try:
+            print(f"Processing S3 folder: {s3_folder}")
 
-        local_folder = os.path.join(local_base_dir, s3_folder)
-        print(f"Local folder path: {local_folder}")
+            local_folder = os.path.join(local_base_dir, s3_folder)
+            print(f"Local folder path: {local_folder}")
 
-        # Inputs come from the INPUT bucket.
-        download_s3_folder(input_bucket, s3_folder, local_folder)
+            # Inputs come from the INPUT bucket.
+            download_s3_folder(input_bucket, s3_folder, local_folder)
 
-        # Extract form data (no email anymore); now returns per-sample specs.
-        referenceFile, poly, read_paths, name, extra_flags, app, sample_specs = \
-            extract_form_data(local_folder)
+            # Extract form data (no email anymore); now returns per-sample specs.
+            referenceFile, poly, read_paths, name, extra_flags, app, sample_specs = \
+                extract_form_data(local_folder)
 
-        print(f"Reference: {referenceFile} | poly: {poly} | name: {name!r} | flags: {extra_flags}")
-        print(f"Samples: {[s['key'] for s in sample_specs]}")
+            print(f"Reference: {referenceFile} | poly: {poly} | name: {name!r} | flags: {extra_flags}")
+            print(f"Samples: {[s['key'] for s in sample_specs]}")
 
-        if not sample_specs:
-            print("[FAILED] No samples / reads found in form-data.txt")
-            append_seen_folder(failed_log_file_path, s3_folder)
-            return False
+            if not sample_specs:
+                usage.fail("No samples / reads found in form-data.txt")
+                print("[FAILED] No samples / reads found in form-data.txt")
+                append_seen_folder(failed_log_file_path, s3_folder)
+                return False
 
-        if referenceFile == "None" or not os.path.exists(referenceFile):
-            print(f"[FAILED] Reference not available: {referenceFile}")
-            append_seen_folder(failed_log_file_path, s3_folder)
-            return False
+            if referenceFile == "None" or not os.path.exists(referenceFile):
+                usage.fail(f"Reference not available: {referenceFile}")
+                print(f"[FAILED] Reference not available: {referenceFile}")
+                append_seen_folder(failed_log_file_path, s3_folder)
+                return False
 
-        # ---- run each sample independently ----
-        succeeded = []
-        for sample in sample_specs:
-            ok = _process_one_sample(
-                sample, s3_folder, results_bucket, referenceFile, poly,
-                name, extra_flags, local_base_dir, base_output_dir,
+            # ---- run each sample independently ----
+            succeeded = []
+            for sample in sample_specs:
+                ok = _process_one_sample(
+                    sample, s3_folder, results_bucket, referenceFile, poly,
+                    name, extra_flags, local_base_dir, base_output_dir,
+                )
+                if ok:
+                    succeeded.append(sample)
+
+            failed_samples = [sample["key"] for sample in sample_specs if sample not in succeeded]
+            if failed_samples:
+                usage.fail("Failed samples: " + ", ".join(failed_samples))
+
+            if not succeeded:
+                print(f"[FAILED] All samples failed for {s3_folder}")
+                append_seen_folder(failed_log_file_path, s3_folder)
+                return False
+
+            # ---- write the samples manifest the viewer reads ----
+            manifest = {
+                "slug": s3_folder.rstrip("/"),
+                "run_name": name,
+                "samples": [{"label": s["label"], "key": s["key"]} for s in succeeded],
+            }
+            manifest_path = os.path.join(base_output_dir, s3_folder, "samples.json")
+            os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
+            with open(manifest_path, "w") as mf:
+                json.dump(manifest, mf, indent=2)
+            # upload to <slug>/samples.json  (inline JSON)
+            s3_client.upload_file(
+                Filename=manifest_path,
+                Bucket=results_bucket,
+                Key=f"{s3_folder}samples.json",
+                ExtraArgs={"ContentType": "application/json", "ContentDisposition": "inline"},
             )
-            if ok:
-                succeeded.append(sample)
+            print(f"[manifest] Wrote samples.json with {len(succeeded)} sample(s)")
 
-        if not succeeded:
-            print(f"[FAILED] All samples failed for {s3_folder}")
+            append_seen_folder(log_file_path, s3_folder)
+            print(f"Completed processing for folder: {s3_folder} "
+                  f"({len(succeeded)}/{len(sample_specs)} samples ok)")
+            return True
+
+        except Exception as exc:
+            usage.fail(str(exc))
+            print(f"[FAILED] Unexpected error while processing {s3_folder}: {exc}")
             append_seen_folder(failed_log_file_path, s3_folder)
+            print(f"[FAILED] Added to failed folders log: {s3_folder}")
             return False
-
-        # ---- write the samples manifest the viewer reads ----
-        manifest = {
-            "slug": s3_folder.rstrip("/"),
-            "run_name": name,
-            "samples": [{"label": s["label"], "key": s["key"]} for s in succeeded],
-        }
-        manifest_path = os.path.join(base_output_dir, s3_folder, "samples.json")
-        os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
-        with open(manifest_path, "w") as mf:
-            json.dump(manifest, mf, indent=2)
-        # upload to <slug>/samples.json  (inline JSON)
-        s3_client.upload_file(
-            Filename=manifest_path,
-            Bucket=results_bucket,
-            Key=f"{s3_folder}samples.json",
-            ExtraArgs={"ContentType": "application/json", "ContentDisposition": "inline"},
-        )
-        print(f"[manifest] Wrote samples.json with {len(succeeded)} sample(s)")
-
-        append_seen_folder(log_file_path, s3_folder)
-        print(f"Completed processing for folder: {s3_folder} "
-              f"({len(succeeded)}/{len(sample_specs)} samples ok)")
-        return True
-
-    except Exception as exc:
-        print(f"[FAILED] Unexpected error while processing {s3_folder}: {exc}")
-        append_seen_folder(failed_log_file_path, s3_folder)
-        print(f"[FAILED] Added to failed folders log: {s3_folder}")
-        return False
 
 
 if __name__ == "__main__":

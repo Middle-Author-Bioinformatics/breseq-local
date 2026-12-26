@@ -1,3 +1,4 @@
+from mab_usage import UsageJob
 import boto3
 import os
 import subprocess
@@ -526,307 +527,313 @@ def process_s3_folder(s3_folder, bucket_name, local_base_dir, base_output_dir):
     This function is designed to be run concurrently by ThreadPoolExecutor.
     Each invocation uses unique local/output paths derived from s3_folder.
     """
-    try:
-        print(f"Processing S3 folder: {s3_folder}")
+    with UsageJob("breseq", s3_folder, f"s3://{bucket_name}",
+                  log_path="/home/ark/MAB/bin/cronlogs/breseqapp_cron.log") as usage:
+        try:
+            print(f"Processing S3 folder: {s3_folder}")
 
-        local_folder = os.path.join(local_base_dir, s3_folder)
-        print(f"Local folder path: {local_folder}")
+            local_folder = os.path.join(local_base_dir, s3_folder)
+            print(f"Local folder path: {local_folder}")
 
-        download_s3_folder(bucket_name, s3_folder, local_folder)
+            download_s3_folder(bucket_name, s3_folder, local_folder)
 
-        # Extract form data and send notification email
-        email, referenceFile, poly, fwd, rev, app = extract_form_data(local_folder)
-        if email:
-            if app == "evolvingstem":
-                subject = f"Data received for your variant-calling analysis"
-                body = (
-                    f"Hi,\n\n"
-                    "We have received your sequencing data.\n"
-                    "You will recieve another email once the results are ready.\n\n"
-                    "If you have any questions, feel free to reach out.\n\n"
-                    "Best regards,\nEvolvingSTEM Team\n"
-                )
-                sender_email = "binfo@midauthorbio.com"
-                send_email_without_attachment(
-                    sender_email=sender_email,
-                    recipient_email=email,
-                    subject=subject,
-                    body=body
-                )
+            # Extract form data and send notification email
+            email, referenceFile, poly, fwd, rev, app = extract_form_data(local_folder)
+            if email:
+                if app == "evolvingstem":
+                    subject = f"Data received for your variant-calling analysis"
+                    body = (
+                        f"Hi,\n\n"
+                        "We have received your sequencing data.\n"
+                        "You will recieve another email once the results are ready.\n\n"
+                        "If you have any questions, feel free to reach out.\n\n"
+                        "Best regards,\nEvolvingSTEM Team\n"
+                    )
+                    sender_email = "binfo@midauthorbio.com"
+                    send_email_without_attachment(
+                        sender_email=sender_email,
+                        recipient_email=email,
+                        subject=subject,
+                        body=body
+                    )
+                else:
+                    subject = f"Data received for your variant-calling analysis"
+                    body = (
+                        f"Hi,\n\n"
+                        "We have received your sequencing data.\n"
+                        "You will recieve another email once the results are ready.\n\n"
+                        "If you have any questions, feel free to reach out.\n\n"
+                        "Best regards,\nMAB Team\n"
+                    )
+                    sender_email = "binfo@midauthorbio.com"
+                    send_email_without_attachment(
+                        sender_email=sender_email,
+                        recipient_email=email,
+                        subject=subject,
+                        body=body
+                    )
             else:
-                subject = f"Data received for your variant-calling analysis"
-                body = (
-                    f"Hi,\n\n"
-                    "We have received your sequencing data.\n"
-                    "You will recieve another email once the results are ready.\n\n"
-                    "If you have any questions, feel free to reach out.\n\n"
-                    "Best regards,\nMAB Team\n"
-                )
-                sender_email = "binfo@midauthorbio.com"
-                send_email_without_attachment(
-                    sender_email=sender_email,
-                    recipient_email=email,
-                    subject=subject,
-                    body=body
-                )
-        else:
-            print(f"No valid form-data.txt found or missing email/name in: {local_folder}")
+                print(f"No valid form-data.txt found or missing email/name in: {local_folder}")
 
-        # fastq_files = find_fastq_files(local_folder)
-        print(f"FASTQ files found: {fwd, rev}")
+            # fastq_files = find_fastq_files(local_folder)
+            print(f"FASTQ files found: {fwd, rev}")
 
-        fastq_ok = True
-        fastq_errors = []
+            fastq_ok = True
+            fastq_errors = []
 
-        for fastq_path in [fwd, rev]:
-            if fastq_path and fastq_path != "N/A":
-                ok, err = validate_fastq_file(fastq_path)
-                if not ok:
-                    fastq_ok = False
-                    fastq_errors.append(err)
+            for fastq_path in [fwd, rev]:
+                if fastq_path and fastq_path != "N/A":
+                    ok, err = validate_fastq_file(fastq_path)
+                    if not ok:
+                        fastq_ok = False
+                        fastq_errors.append(err)
 
-        if not fastq_ok:
-            print("[FASTQ-CHECK] FAILED")
-            for err in fastq_errors:
-                print(f"[FASTQ-CHECK] {err}")
+            if not fastq_ok:
+                usage.fail("FASTQ validation failed: " + "; ".join(fastq_errors))
+                print("[FASTQ-CHECK] FAILED")
+                for err in fastq_errors:
+                    print(f"[FASTQ-CHECK] {err}")
 
-            append_seen_folder(failed_log_file_path, s3_folder)
-            print(f"[FAILED] Added to failed folders log: {s3_folder}")
-            return False
-
-        # Define output directory
-        output_dir = os.path.join(base_output_dir, s3_folder)
-        # os.system(f"mkdir -p {output_dir}")
-        print(f"Output directory path: {output_dir}")
-
-        breseq_success = False
-
-        gd_file = os.path.join(output_dir, "output", "output.gd")
-
-        # Skip breseq only if real breseq output exists
-        if not os.path.exists(gd_file):
-            print("Valid breseq output not found. Running Breseq.")
-
-            if fwd and rev:
-                print("Running breseq with paired-end reads")
-                breseq_success = run_breseq_command(
-                    local_folder,
-                    fwd,
-                    rev,
-                    output_dir,
-                    poly,
-                    referenceFile,
-                    threads=BRESEQ_THREADS_PER_JOB
-                )
-
-            elif fwd:
-                print("Running breseq with single-end reads")
-                breseq_success = run_breseq_command(
-                    local_folder,
-                    fwd,
-                    None,
-                    output_dir,
-                    poly,
-                    referenceFile,
-                    threads=BRESEQ_THREADS_PER_JOB
-                )
-
-            else:
-                print("No forward reads found — skipping breseq")
                 append_seen_folder(failed_log_file_path, s3_folder)
                 print(f"[FAILED] Added to failed folders log: {s3_folder}")
                 return False
 
-        else:
-            print("Valid breseq output found. Skipping Breseq.")
-            breseq_success = True
+            # Define output directory
+            output_dir = os.path.join(base_output_dir, s3_folder)
+            # os.system(f"mkdir -p {output_dir}")
+            print(f"Output directory path: {output_dir}")
 
-        if not breseq_success:
-            print(f"[FAILED] breseq failed for {s3_folder}")
+            breseq_success = False
+
+            gd_file = os.path.join(output_dir, "output", "output.gd")
+
+            # Skip breseq only if real breseq output exists
+            if not os.path.exists(gd_file):
+                print("Valid breseq output not found. Running Breseq.")
+
+                if fwd and rev:
+                    print("Running breseq with paired-end reads")
+                    breseq_success = run_breseq_command(
+                        local_folder,
+                        fwd,
+                        rev,
+                        output_dir,
+                        poly,
+                        referenceFile,
+                        threads=BRESEQ_THREADS_PER_JOB
+                    )
+
+                elif fwd:
+                    print("Running breseq with single-end reads")
+                    breseq_success = run_breseq_command(
+                        local_folder,
+                        fwd,
+                        None,
+                        output_dir,
+                        poly,
+                        referenceFile,
+                        threads=BRESEQ_THREADS_PER_JOB
+                    )
+
+                else:
+                    usage.fail("No forward reads found")
+                    print("No forward reads found — skipping breseq")
+                    append_seen_folder(failed_log_file_path, s3_folder)
+                    print(f"[FAILED] Added to failed folders log: {s3_folder}")
+                    return False
+
+            else:
+                print("Valid breseq output found. Skipping Breseq.")
+                breseq_success = True
+
+            if not breseq_success:
+                usage.fail("breseq command failed; see the worker log")
+                print(f"[FAILED] breseq failed for {s3_folder}")
+                append_seen_folder(failed_log_file_path, s3_folder)
+                print(f"[FAILED] Added to failed folders log: {s3_folder}")
+                return False
+
+            outtar = ''
+            # Proceed to mutation extraction and coverage calculations
+            if os.path.exists(output_dir):
+                print(f"Processing output directory: {output_dir}")
+
+                # Mutation file extraction (from breseq output.gd → JSON)
+                mutation_file = os.path.join(output_dir, "mutation_predictions.json")
+
+                if not os.path.exists(mutation_file):
+                    print("[mutation-json] Missing → generating from output.gd")
+                    success = generate_mutation_json(output_dir)
+
+                    if not success:
+                        print("[mutation-json] FAILED to generate mutation JSON")
+                else:
+                    print(f"[mutation-json] Found existing mutation file: {mutation_file}")
+
+                # Coverage file processing
+                # coverage_file = os.path.join(output_dir, "data", "coverage.txt")
+                coverage_file = run_samtools_command(output_dir)
+                if coverage_file and os.path.exists(coverage_file):
+                    print(f"Coverage file exists: {coverage_file}")
+                else:
+                    print(f"Coverage file does not exist: {coverage_file}")
+
+                # Averages file creation
+                averages_file = os.path.join(output_dir, "averages.csv")
+                if coverage_file:
+                    calculate_coverage_averages(coverage_file, output_dir)
+                    if os.path.exists(averages_file):
+                        print(f"Averages file exists: {averages_file}")
+                    else:
+                        print(f"Averages file does not exist: {averages_file}")
+
+                # Averages file creation
+                bam_file = os.path.join(output_dir, "data", "reference.bam")
+                if os.path.exists(bam_file):
+                    print(f"BAM file exists: {bam_file}")
+                else:
+                    print(f"BAM file does not exist: {bam_file}")
+
+                # Averages file creation
+                bai_file = os.path.join(output_dir, "data", "reference.bam.bai")
+                if os.path.exists(bai_file):
+                    print(f"BAM file exists: {bai_file}")
+                else:
+                    print(f"BAM file does not exist: {bai_file}")
+
+                # Attempt to upload files to S3
+                print("Starting upload to S3...")
+                if os.path.exists(output_dir):
+                    print(f"Uploading output dir: {output_dir.rstrip('/')}")
+                    breseq_html_dir = os.path.join(output_dir, "output")
+
+                    upload_directory_with_mime(
+                        breseq_html_dir,
+                        bucket_name,
+                        f"{s3_folder}output"
+                    )
+
+                    # s3_folder = s3_folder.rstrip('/')
+                    # compress the output folder below
+                    os.system(f"tar -czf {output_dir.rstrip('/')}.tar.gz -C {output_dir.rstrip('/')} .")
+                    outtar = f"{output_dir.rstrip('/')}.tar.gz"
+                    upload_file_to_s3(bucket_name, s3_folder, outtar)
+                else:
+                    print(f"Output directory not found, skipping upload: {output_dir}")
+
+                if os.path.exists(mutation_file):
+                    print(f"Uploading mutation file: {mutation_file}")
+                    upload_file_to_s3(bucket_name, s3_folder, mutation_file)
+                else:
+                    print(f"Mutation file not found, skipping upload: {mutation_file}")
+
+                if coverage_file and os.path.exists(coverage_file):
+                    print(f"Uploading coverage file: {coverage_file}")
+                    upload_file_to_s3(bucket_name, s3_folder, coverage_file)
+                else:
+                    print(f"Coverage file not found, skipping upload: {coverage_file}")
+
+                if os.path.exists(averages_file):
+                    print(f"Uploading averages file: {averages_file}")
+                    upload_file_to_s3(bucket_name, s3_folder, averages_file)
+                else:
+                    print(f"Averages file not found, skipping upload: {averages_file}")
+
+                if os.path.exists(bam_file):
+                    print(f"Uploading BAM file: {bam_file}")
+                    upload_file_to_s3(bucket_name, s3_folder, bam_file)
+                else:
+                    print(f"BAM file not found, skipping upload: {bam_file}")
+
+                if os.path.exists(bai_file):
+                    print(f"Uploading BAI file: {bai_file}")
+                    upload_file_to_s3(bucket_name, s3_folder, bai_file)
+                else:
+                    print(f"BAI file not found, skipping upload: {bai_file}")
+
+                contigsFile = os.path.join(output_dir, "data", "reference.fasta")
+                # s3_path_contigs = f"s3://{bucket_name}/{s3_folder}"
+                if os.path.exists(contigsFile):
+                    print(f"Preparing and uploading reference files based on: {contigsFile}")
+                    subprocess.run(["samtools", "faidx", contigsFile], check=True)
+                    contigsIndex = contigsFile + ".fai"
+                    upload_file_to_s3(bucket_name, s3_folder, contigsFile)
+                    upload_file_to_s3(bucket_name, s3_folder, contigsIndex)
+                else:
+                    print(f"Contigs file not found, skipping upload: {contigsFile}")
+
+            else:
+                print(f"Output directory not found, skipping further processing for: {s3_folder}")
+
+            # Cleanup: delete the local folder after processing (commented out for testing)
+            # import shutil
+            # shutil.rmtree(local_folder)
+
+            # Generate presigned URLs for download links
+            download_links = []
+            for file_path in [outtar]:
+                if os.path.exists(file_path):
+                    key = os.path.join(s3_folder, os.path.basename(file_path))
+                    url = generate_presigned_url(bucket_name, key, expiration=86400)
+                    if url:
+                        short_url = shorten_url(url)
+                        download_links.append(f"{os.path.basename(file_path)}: {short_url}")
+
+            if email and download_links:
+                if app != "evolvingstem":
+                    subject = f"Your breseq analysis results are ready!"
+                    RETENTION_DAYS = "30"
+                    body = (
+                            "Dear colleague,\n\n"
+                            "Your sequencing data has been analyzed and predicted mutations were identified. "
+                            "You can access your results by downloading the files below.\n\n"
+                            "For convenient browsing, your results will also be available on\n"
+                            "https://midauthorbio.com/#breseq\n"
+                            f"for {RETENTION_DAYS} days, after which they may be removed from the server.\n\n"
+                            "The primary results file is located in the `/output` folder and is called "
+                            "`index.html`. You should also review `summary.html` and `marginal.html`.\n\n"
+                            "More instructions on interpreting breseq output are available here:\n"
+                            "https://github.com/barricklab/breseq/wiki\n\n"
+                            "Downloadable files:\n"
+                            + "\n".join(download_links) +
+                            "\n\n"
+                    )
+                else:
+                    subject = f"Your breseq analysis results are ready!"
+                    RETENTION_DAYS = "30"
+                    body = (
+                            "Dear colleague,\n\n"
+                            "Your sequencing data has been analyzed and predicted mutations were identified. "
+                            "You can access your results by downloading the files below.\n\n"
+                            "For convenient browsing, your results will also be available on\n"
+                            "https://evolvingstem.midauthorbio.com/\n"
+                            f"for {RETENTION_DAYS} days, after which they may be removed from the server.\n\n"
+                            "The primary results file is located in the `/output` folder and is called "
+                            "`index.html`. You should also review `summary.html` and `marginal.html`.\n\n"
+                            "More instructions on interpreting breseq output are available here:\n"
+                            "https://github.com/barricklab/breseq/wiki\n\n"
+                            "Downloadable files:\n"
+                            + "\n".join(download_links) +
+                            "\n\n"
+                    )
+
+                send_email_without_attachment(
+                    sender_email="binfo@midauthorbio.com",
+                    recipient_email=email,
+                    subject=subject,
+                    body=body
+                )
+
+            append_seen_folder(log_file_path, s3_folder)
+            print(f"Completed processing for folder: {s3_folder}")
+            return True
+
+        except Exception as exc:
+            usage.fail(str(exc))
+            print(f"[FAILED] Unexpected error while processing {s3_folder}: {exc}")
             append_seen_folder(failed_log_file_path, s3_folder)
             print(f"[FAILED] Added to failed folders log: {s3_folder}")
             return False
-
-        outtar = ''
-        # Proceed to mutation extraction and coverage calculations
-        if os.path.exists(output_dir):
-            print(f"Processing output directory: {output_dir}")
-
-            # Mutation file extraction (from breseq output.gd → JSON)
-            mutation_file = os.path.join(output_dir, "mutation_predictions.json")
-
-            if not os.path.exists(mutation_file):
-                print("[mutation-json] Missing → generating from output.gd")
-                success = generate_mutation_json(output_dir)
-
-                if not success:
-                    print("[mutation-json] FAILED to generate mutation JSON")
-            else:
-                print(f"[mutation-json] Found existing mutation file: {mutation_file}")
-
-            # Coverage file processing
-            # coverage_file = os.path.join(output_dir, "data", "coverage.txt")
-            coverage_file = run_samtools_command(output_dir)
-            if coverage_file and os.path.exists(coverage_file):
-                print(f"Coverage file exists: {coverage_file}")
-            else:
-                print(f"Coverage file does not exist: {coverage_file}")
-
-            # Averages file creation
-            averages_file = os.path.join(output_dir, "averages.csv")
-            if coverage_file:
-                calculate_coverage_averages(coverage_file, output_dir)
-                if os.path.exists(averages_file):
-                    print(f"Averages file exists: {averages_file}")
-                else:
-                    print(f"Averages file does not exist: {averages_file}")
-
-            # Averages file creation
-            bam_file = os.path.join(output_dir, "data", "reference.bam")
-            if os.path.exists(bam_file):
-                print(f"BAM file exists: {bam_file}")
-            else:
-                print(f"BAM file does not exist: {bam_file}")
-
-            # Averages file creation
-            bai_file = os.path.join(output_dir, "data", "reference.bam.bai")
-            if os.path.exists(bai_file):
-                print(f"BAM file exists: {bai_file}")
-            else:
-                print(f"BAM file does not exist: {bai_file}")
-
-            # Attempt to upload files to S3
-            print("Starting upload to S3...")
-            if os.path.exists(output_dir):
-                print(f"Uploading output dir: {output_dir.rstrip('/')}")
-                breseq_html_dir = os.path.join(output_dir, "output")
-
-                upload_directory_with_mime(
-                    breseq_html_dir,
-                    bucket_name,
-                    f"{s3_folder}output"
-                )
-
-                # s3_folder = s3_folder.rstrip('/')
-                # compress the output folder below
-                os.system(f"tar -czf {output_dir.rstrip('/')}.tar.gz -C {output_dir.rstrip('/')} .")
-                outtar = f"{output_dir.rstrip('/')}.tar.gz"
-                upload_file_to_s3(bucket_name, s3_folder, outtar)
-            else:
-                print(f"Output directory not found, skipping upload: {output_dir}")
-
-            if os.path.exists(mutation_file):
-                print(f"Uploading mutation file: {mutation_file}")
-                upload_file_to_s3(bucket_name, s3_folder, mutation_file)
-            else:
-                print(f"Mutation file not found, skipping upload: {mutation_file}")
-
-            if coverage_file and os.path.exists(coverage_file):
-                print(f"Uploading coverage file: {coverage_file}")
-                upload_file_to_s3(bucket_name, s3_folder, coverage_file)
-            else:
-                print(f"Coverage file not found, skipping upload: {coverage_file}")
-
-            if os.path.exists(averages_file):
-                print(f"Uploading averages file: {averages_file}")
-                upload_file_to_s3(bucket_name, s3_folder, averages_file)
-            else:
-                print(f"Averages file not found, skipping upload: {averages_file}")
-
-            if os.path.exists(bam_file):
-                print(f"Uploading BAM file: {bam_file}")
-                upload_file_to_s3(bucket_name, s3_folder, bam_file)
-            else:
-                print(f"BAM file not found, skipping upload: {bam_file}")
-
-            if os.path.exists(bai_file):
-                print(f"Uploading BAI file: {bai_file}")
-                upload_file_to_s3(bucket_name, s3_folder, bai_file)
-            else:
-                print(f"BAI file not found, skipping upload: {bai_file}")
-
-            contigsFile = os.path.join(output_dir, "data", "reference.fasta")
-            # s3_path_contigs = f"s3://{bucket_name}/{s3_folder}"
-            if os.path.exists(contigsFile):
-                print(f"Preparing and uploading reference files based on: {contigsFile}")
-                subprocess.run(["samtools", "faidx", contigsFile], check=True)
-                contigsIndex = contigsFile + ".fai"
-                upload_file_to_s3(bucket_name, s3_folder, contigsFile)
-                upload_file_to_s3(bucket_name, s3_folder, contigsIndex)
-            else:
-                print(f"Contigs file not found, skipping upload: {contigsFile}")
-
-        else:
-            print(f"Output directory not found, skipping further processing for: {s3_folder}")
-
-        # Cleanup: delete the local folder after processing (commented out for testing)
-        # import shutil
-        # shutil.rmtree(local_folder)
-
-        # Generate presigned URLs for download links
-        download_links = []
-        for file_path in [outtar]:
-            if os.path.exists(file_path):
-                key = os.path.join(s3_folder, os.path.basename(file_path))
-                url = generate_presigned_url(bucket_name, key, expiration=86400)
-                if url:
-                    short_url = shorten_url(url)
-                    download_links.append(f"{os.path.basename(file_path)}: {short_url}")
-
-        if email and download_links:
-            if app != "evolvingstem":
-                subject = f"Your breseq analysis results are ready!"
-                RETENTION_DAYS = "30"
-                body = (
-                        "Dear colleague,\n\n"
-                        "Your sequencing data has been analyzed and predicted mutations were identified. "
-                        "You can access your results by downloading the files below.\n\n"
-                        "For convenient browsing, your results will also be available on\n"
-                        "https://midauthorbio.com/#breseq\n"
-                        f"for {RETENTION_DAYS} days, after which they may be removed from the server.\n\n"
-                        "The primary results file is located in the `/output` folder and is called "
-                        "`index.html`. You should also review `summary.html` and `marginal.html`.\n\n"
-                        "More instructions on interpreting breseq output are available here:\n"
-                        "https://github.com/barricklab/breseq/wiki\n\n"
-                        "Downloadable files:\n"
-                        + "\n".join(download_links) +
-                        "\n\n"
-                )
-            else:
-                subject = f"Your breseq analysis results are ready!"
-                RETENTION_DAYS = "30"
-                body = (
-                        "Dear colleague,\n\n"
-                        "Your sequencing data has been analyzed and predicted mutations were identified. "
-                        "You can access your results by downloading the files below.\n\n"
-                        "For convenient browsing, your results will also be available on\n"
-                        "https://evolvingstem.midauthorbio.com/\n"
-                        f"for {RETENTION_DAYS} days, after which they may be removed from the server.\n\n"
-                        "The primary results file is located in the `/output` folder and is called "
-                        "`index.html`. You should also review `summary.html` and `marginal.html`.\n\n"
-                        "More instructions on interpreting breseq output are available here:\n"
-                        "https://github.com/barricklab/breseq/wiki\n\n"
-                        "Downloadable files:\n"
-                        + "\n".join(download_links) +
-                        "\n\n"
-                )
-
-            send_email_without_attachment(
-                sender_email="binfo@midauthorbio.com",
-                recipient_email=email,
-                subject=subject,
-                body=body
-            )
-
-        append_seen_folder(log_file_path, s3_folder)
-        print(f"Completed processing for folder: {s3_folder}")
-        return True
-
-    except Exception as exc:
-        print(f"[FAILED] Unexpected error while processing {s3_folder}: {exc}")
-        append_seen_folder(failed_log_file_path, s3_folder)
-        print(f"[FAILED] Added to failed folders log: {s3_folder}")
-        return False
 
 
 if __name__ == "__main__":
